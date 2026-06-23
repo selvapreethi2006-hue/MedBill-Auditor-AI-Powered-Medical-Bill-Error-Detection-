@@ -1,0 +1,149 @@
+import re
+from google import genai
+from google.genai.errors import APIError
+
+API_KEY = GEMINI_API_KEY=your_new_key_here
+if API_KEY == "PASTE_YOUR_NEW_API_KEY_HERE" or not API_KEY:
+    raise ValueError("Please provide a valid Gemini API key.")
+
+client = genai.Client(api_key=API_KEY)
+
+MEDICAL_CODES = {
+    "99213": {"description": "Office visit, low complexity (15 min)", "typical": "$75-$120",  "red_flag": "Over $150"},
+    "99214": {"description": "Office visit, moderate complexity (25 min)", "typical": "$110-$160", "red_flag": "Over $220"},
+    "99215": {"description": "Office visit, high complexity (40 min)", "typical": "$150-$220", "red_flag": "Over $300"},
+    "36415": {"description": "Blood draw", "typical": "$10-$25",  "red_flag": "Over $50"},
+    "80053": {"description": "Metabolic panel (blood test)", "typical": "$15-$45", "red_flag": "Over $80"},
+    "93000": {"description": "ECG/EKG heart test", "typical": "$30-$100", "red_flag": "Over $200"},
+}
+
+
+def redact_pii(text: str) -> tuple[str, int]:
+    """Remove personal information before AI sees anything."""
+    count = 0
+
+    # Email addresses
+    text, n = re.subn(
+        r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b',
+        '[EMAIL REDACTED]', text
+    )
+    count += n
+
+    # Social Security Numbers (###-##-####)
+    text, n = re.subn(r'\b\d{3}-\d{2}-\d{4}\b', '[SSN REDACTED]', text)
+    count += n
+
+    # Phone numbers (various formats)
+    text, n = re.subn(
+        r'\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b',
+        '[PHONE REDACTED]', text
+    )
+    count += n
+
+    # Member / Policy IDs
+    text, n = re.subn(
+        r'(Member\s*ID|Policy\s*#?):\s*\S+',
+        r'\1: [REDACTED]', text, flags=re.I
+    )
+    count += n
+
+    # Patient / Name fields — now handles single and multi-word names
+    text, n = re.subn(
+        r'(Patient|Name):\s*[A-Za-z][A-Za-z\'\-]*(?:\s+[A-Za-z][A-Za-z\'\-]*)*',
+        r'\1: [NAME REDACTED]', text, flags=re.I
+    )
+    count += n
+
+    # Date of birth
+    text, n = re.subn(r'(DOB|Date of Birth):\s*\S+', r'\1: [REDACTED]', text, flags=re.I)
+    count += n
+
+    return text, count
+
+
+def audit_bill(bill_text: str) -> str:
+    """Send redacted bill to Gemini for analysis."""
+    if not bill_text.strip():
+        return "Error: Bill text is empty after redaction."
+
+    knowledge = "STANDARD MEDICAL COSTS:\n"
+    for code, info in MEDICAL_CODES.items():
+        knowledge += (
+            f"CPT {code}: {info['description']} | "
+            f"Typical: {info['typical']} | "
+            f"Red flag: {info['red_flag']}\n"
+        )
+
+    prompt = f"""You are MedBill Auditor, an AI agent that finds overcharges in medical bills.
+
+{knowledge}
+
+BILL TO AUDIT:
+{bill_text}
+
+PROVIDE THIS REPORT:
+1. CHARGES FOUND - List each line item with the billed amount
+2. ANALYSIS - Compare each charge to the standard costs above
+3. ISSUES - Flag overcharges as HIGH (exceeds red-flag threshold) or MEDIUM (above typical range)
+4. SAVINGS - Estimate total potential savings if overcharges are corrected
+5. ACTIONS - Concrete next steps the patient should take
+
+Be specific with dollar amounts. Be concise and helpful.
+"""
+
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+
+        # FIX: safely access the response text
+        if response.candidates and response.candidates[0].content.parts:
+            return response.text
+        return "No response generated. The model may have blocked the content."
+
+    except APIError as e:
+        return f"API Error ({e.code}): {e.message}"
+    except Exception as e:
+        return f"Unexpected error: {e}"
+
+
+if __name__ == "__main__":
+    print("\n" + "=" * 60)
+    print("    MEDBILL AUDITOR - AI Medical Bill Error Detector")
+    print("=" * 60)
+
+    sample_bill = """
+MEDICAL BILL
+Patient: Sarah Johnson
+Member ID: MED2024-88321
+DOB: 08/12/1975
+Date: March 15, 2024
+
+CPT 99213 - Office Visit    - $250.00
+CPT 36415 - Blood Draw      - $85.00
+CPT 80053 - Metabolic Panel - $195.00
+CPT 93000 - EKG             - $350.00
+
+Total: $880.00
+
+Provider: Metro Health Center
+Phone: 214-555-0187
+Email: billing@metrohealth.com
+"""
+
+    print("\nREDACTING PERSONAL INFO...")
+    clean_bill, redactions = redact_pii(sample_bill)
+    print(f"Removed {redactions} personal identifier(s).")
+    print("\nRedacted bill preview:")
+    print(clean_bill)
+
+    print("\nAI AGENT AUDITING BILL...\n")
+    report = audit_bill(clean_bill)
+
+    print("=" * 60)
+    print("AUDIT REPORT")
+    print("=" * 60)
+    print(report)
+    print("=" * 60)
+    print("AUDIT COMPLETE")
